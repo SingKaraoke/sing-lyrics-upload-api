@@ -36,8 +36,3 @@ require (
 	golang.org/x/text v0.41.0 // indirect
 	gopkg.in/ini.v1 v1.67.3 // indirect
 )
-
-// TEMPORARY local dev only: sing-lyrics-pkg isn't published/tagged yet.
-// Delete this line once github.com/SingKaraoke/sing-lyrics-pkg has a real
-// tag, then bump the require above to that version and run `go mod tidy`.
-replace github.com/SingKaraoke/sing-lyrics-pkg => ../sing-lyrics-pkg
