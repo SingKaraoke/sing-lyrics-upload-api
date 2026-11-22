@@ -15,6 +15,7 @@ import (
 	"github.com/SingKaraoke/sing-lyrics-pkg/objectstorage"
 	"github.com/SingKaraoke/sing-lyrics-pkg/search"
 	"github.com/SingKaraoke/sing-lyrics-upload-api/internal/handler"
+	"github.com/SingKaraoke/sing-lyrics-upload-api/internal/lines"
 	"github.com/SingKaraoke/sing-lyrics-upload-api/internal/middleware"
 	"github.com/SingKaraoke/sing-lyrics-upload-api/internal/repository"
 	"github.com/SingKaraoke/sing-lyrics-upload-api/internal/service"
@@ -60,24 +61,40 @@ func run() error {
 	lyricsRepo := repository.NewLyricsRepository(pool)
 	revisionRepo := repository.NewRevisionRepository(pool)
 
-	ingestSvc := service.NewIngestService(trackRepo, lyricsRepo, revisionRepo, r2, cfg.R2WriteAccount, meili)
+	deviceAdmin := repository.NewDeviceAdmin(pool)
+	lineIndex := lines.New(cfg.MeiliURL, cfg.MeiliKey)
+	if err := lineIndex.EnsureIndex(ctx); err != nil {
+		slog.Warn("lyric line index not ready; line search stays empty until Meilisearch answers", "error", err)
+	}
+	ingestSvc := service.NewIngestService(trackRepo, lyricsRepo, revisionRepo, deviceAdmin, r2, cfg.R2WriteAccount, meili, lineIndex)
 	uploadHandler := handler.NewUploadHandler(ingestSvc)
+	deviceHandler := handler.NewDeviceHandler(deviceAdmin)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc("POST /v1/lyrics/{isrc}", uploadHandler.Upload)
+	mux.HandleFunc("POST /v1/lyrics", uploadHandler.Upload) // songs without an ISRC: ?title=&artist=&durationMs=
+	mux.HandleFunc("POST /v1/revisions/{revision}/rollback", uploadHandler.Rollback)
+	mux.HandleFunc("POST /v1/revisions/{revision}/{decision}", uploadHandler.Moderate)
 
 	sigVerify := middleware.NewSignatureVerifier(devices, nonces, cfg.SignatureMaxSkew)
 	rateLimit := middleware.NewRateLimit(5, 20) // 5 req/s sustained, burst 20, per device/IP
 	bodyLimit := middleware.BodyLimit(cfg.MaxUploadBytes)
 
-	var h http.Handler = mux
-	h = sigVerify.Middleware(h)
-	h = bodyLimit(h)
-	h = rateLimit.Middleware(h)
-	h = middleware.Logging(h)
+	var signed http.Handler = mux
+	signed = sigVerify.Middleware(signed)
+	signed = bodyLimit(signed)
+	signed = rateLimit.Middleware(signed)
+
+	// Registration is the one unsigned write: a much tighter per-IP limit (a few per hour).
+	registerLimit := middleware.NewRateLimit(1.0/1200, 3)
+	root := http.NewServeMux()
+	root.Handle("POST /v1/devices/register", registerLimit.Middleware(http.HandlerFunc(deviceHandler.Register)))
+	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	root.Handle("/", signed)
+	h := middleware.Logging(root)
 
 	srv := &http.Server{
 		Addr:         cfg.HTTPAddr,
